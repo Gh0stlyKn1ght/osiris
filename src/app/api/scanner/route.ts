@@ -9,6 +9,35 @@ import { validateHost, isRateLimited, getClientIp } from '@/lib/ssrf-guard';
 const SCANNER_URL = process.env.SCANNER_URL || '';
 const SCANNER_KEY = process.env.SCANNER_KEY || '';
 
+function getScannerBaseUrl(): URL | null {
+  if (!SCANNER_URL) return null;
+
+  try {
+    const url = new URL(SCANNER_URL);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function buildScannerRequestUrl(baseUrl: URL, endpoint: string, params: URLSearchParams): URL {
+  const url = new URL(baseUrl.toString());
+  url.pathname = `${url.pathname.replace(/\/$/, '')}${endpoint}`;
+  url.search = params.toString();
+  return url;
+}
+
+async function readScannerResponse(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    return {
+      error: 'Scanner returned an invalid response',
+    };
+  }
+}
+
 // The string-based regex previously here matched only literal dotted-quad
 // IPv4, missed every IPv6 form, and never resolved hostnames — so an attacker
 // could bypass it with `target=metadata.example.com` (DNS A → 169.254.169.254),
@@ -38,7 +67,8 @@ const ALLOWED_SCANS: Record<string, { endpoint: string; timeout: number }> = {
 
 export async function GET(req: Request) {
   // 1. Check scanner is configured
-  if (!SCANNER_KEY) {
+  const scannerBaseUrl = getScannerBaseUrl();
+  if (!SCANNER_KEY || !scannerBaseUrl) {
     return NextResponse.json({ error: 'Scanner not configured', hint: 'Set SCANNER_URL and SCANNER_KEY in .env' }, { status: 503 });
   }
 
@@ -67,7 +97,7 @@ export async function GET(req: Request) {
   if (!guard.ok) {
     return NextResponse.json({
       error: 'Target blocked',
-      detail: `Target validation failed: ${guard.reason}`,
+      detail: 'Target is not allowed.',
     }, { status: 403 });
   }
 
@@ -84,15 +114,18 @@ export async function GET(req: Request) {
   // 6. Execute scan with tight timeout
   try {
     const params = new URLSearchParams({ key: SCANNER_KEY, target });
-    const res = await fetch(`${SCANNER_URL}${scanConfig.endpoint}?${params.toString()}`, {
+    const scannerRequestUrl = buildScannerRequestUrl(scannerBaseUrl, scanConfig.endpoint, params);
+
+    const res = await fetch(scannerRequestUrl, {
+      cache: 'no-store',
       signal: AbortSignal.timeout(scanConfig.timeout),
     });
-    const data = await res.json();
+    const data = await readScannerResponse(res);
     return NextResponse.json(data, { status: res.status });
-  } catch (e: any) {
+  } catch {
     return NextResponse.json({
       error: 'Scanner unreachable',
-      detail: e.message,
+      detail: 'The configured scanner backend could not be reached.',
     }, { status: 502 });
   }
 }
